@@ -27,16 +27,18 @@ const outputSchema = z.object({
   costCredits: z.number().nullable().meta({ title: 'Reported Credits' } satisfies OutputSchemaMetaType)
 });
 
+const generateInput = z.object({
+  prompt: z.string().trim().min(1).max(10000).meta({ title: 'Prompt', isToolParam: true } satisfies InputSchemaMetaType),
+  model: z.string().trim().min(1).max(256).default('chirp-v6').meta({ title: 'Model' } satisfies InputSchemaMetaType),
+  instrumental: z.boolean().default(true).meta({ title: 'Instrumental' } satisfies InputSchemaMetaType),
+  duration: z.number().int().min(10).max(360).default(10).meta({ title: 'Duration' } satisfies InputSchemaMetaType),
+});
+
 const generateHandler = createToolHandler({
-  inputSchema: z.object({
-    prompt: z.string().trim().min(1).max(10000).meta({ title: 'Prompt', isToolParam: true } satisfies InputSchemaMetaType),
-    model: z.string().trim().min(1).max(256).default('chirp-v6').meta({ title: 'Model' } satisfies InputSchemaMetaType),
-    instrumental: z.boolean().default(true).meta({ title: 'Instrumental' } satisfies InputSchemaMetaType),
-    duration: z.number().int().min(10).max(360).default(10).meta({ title: 'Duration' } satisfies InputSchemaMetaType),
-  }),
+  inputSchema: generateInput,
   outputSchema,
   secretSchema,
-  handler: async (input, ctx) => submitGeneration(input, ctx.secrets?.apiKey ?? '')
+  handler: async (input, ctx) => submitGeneration(generateInput.parse(input), ctx.secrets?.apiKey ?? '')
 });
 
 const retrieveHandler = createToolHandler({
@@ -82,13 +84,13 @@ const batchHandler = createToolHandler({
 export default defineToolSet({
   manifest: {
     pluginId: 'acedataSuno',
-    version: '0.2.4',
+    version: '0.2.5',
     name: { en: 'Suno by Ace Data Cloud', 'zh-CN': 'Suno 音乐 · Ace Data Cloud' },
     description: {
       en: 'Generate Suno music, songs and instrumental audio through Ace Data Cloud, then retrieve the same task.',
       'zh-CN': '通过 Ace Data Cloud 生成 Suno 音乐、歌曲或纯音乐，并查询同一任务。'
     },
-    versionDescription: { en: 'Update bundled Zod to 4.6.6', 'zh-CN': '升级包内 Zod 至 4.6.6' },
+    versionDescription: { en: 'Honor generation defaults in the FastGPT host', 'zh-CN': '兼容 FastGPT 宿主的生成默认值' },
     author: 'Ace Data Cloud',
     repoUrl: 'https://github.com/AceDataCloud/SunoFastGPT',
     tutorialUrl: 'https://github.com/AceDataCloud/SunoFastGPT#quick-start',
