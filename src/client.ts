@@ -1,3 +1,5 @@
+export type Lyric = { title: string; text: string; tags: string[] };
+
 export type TaskResult = {
   taskId: string;
   traceId: string;
@@ -5,6 +7,10 @@ export type TaskResult = {
   success: boolean;
   mediaUrls: string[];
   costCredits: number | null;
+  upsampledTags?: string;
+  lyrics?: Lyric[];
+  vocalClipId?: string;
+  errorCode?: 'missing_result';
 };
 
 export type GenerateInput = {
@@ -19,7 +25,10 @@ const TASK_PATH = '/suno/tasks';
 const successful = new Set(['succeeded', 'success', 'complete', 'completed', 'finished']);
 const failed = new Set(['failed', 'failure', 'error', 'cancelled', 'canceled', 'rejected']);
 const pending = new Set(['pending', 'queued', 'processing', 'running', 'in_progress', 'accepted', 'submitted', 'waiting']);
-const mediaKeys = new Set(['url', 'image_url', 'audio_url', 'video_url', 'file_url', 'media_url']);
+const mediaKeys = new Set(['url', 'audio_url', 'raw_audio_url', 'vocal_audio_url', 'video_url', 'file_url', 'media_url']);
+const coverFile = /\.(?:png|jpe?g|webp|gif|svg|avif)(?:[?#]|$)/i;
+
+type TaskOptions = { lookup?: boolean; taskId?: string; textResult?: 'style' | 'lyrics' };
 
 function obj(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -34,50 +43,117 @@ function id(value: unknown): string {
   return typeof value === 'string' || typeof value === 'number' ? String(value) : '';
 }
 
+function taskKey(value: string): string {
+  return /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value) ? value.toLowerCase() : value;
+}
+
+function states(data: Record<string, unknown> | null): string[] {
+  return [str(data?.status).toLowerCase(), str(data?.state).toLowerCase()].filter(Boolean);
+}
+
+function unavailable(data: Record<string, unknown>): boolean {
+  return data.success === false || Boolean(data.error) ||
+    states(data).some((state) => pending.has(state) || failed.has(state));
+}
+
 function mediaUrls(value: unknown): string[] {
   const urls = new Set<string>();
+  function add(value: unknown): void {
+    if (typeof value === 'string' && /^https:\/\//.test(value) && !coverFile.test(value)) urls.add(value);
+  }
   function visit(node: unknown): void {
     if (Array.isArray(node)) { node.forEach(visit); return; }
     const data = obj(node);
-    if (!data) return;
+    if (!data || unavailable(data)) return;
     for (const [key, child] of Object.entries(data)) {
-      if (mediaKeys.has(key) && typeof child === 'string' && /^https:\/\//.test(child)) urls.add(child);
-      else if (key === 'media_urls' && Array.isArray(child)) {
-        for (const item of child) if (typeof item === 'string' && /^https:\/\//.test(item)) urls.add(item);
-      } else if (['data', 'content', 'result', 'response', 'output', 'images', 'audios', 'videos', 'items', 'task'].includes(key)) visit(child);
+      if (mediaKeys.has(key)) add(child);
+      else if (key === 'media_urls' && Array.isArray(child)) child.forEach(add);
+      else if (['data', 'content', 'result', 'output', 'audios', 'videos', 'items', 'task', 'stem_sets'].includes(key)) visit(child);
     }
   }
   visit(value);
   return [...urls];
 }
 
-export function normalizeTask(body: unknown, fallbackTaskId = ''): TaskResult {
+function lyricsFrom(value: unknown): Lyric[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((value) => {
+    const lyric = obj(value);
+    const text = str(lyric?.text);
+    if (!lyric || !text.trim() || unavailable(lyric)) return [];
+    return [{
+      title: str(lyric.title),
+      text,
+      tags: Array.isArray(lyric.tags) ? lyric.tags.filter((tag): tag is string => typeof tag === 'string') : [],
+    }];
+  });
+}
+
+function vocalClipIdFrom(data: Record<string, unknown> | null): string {
+  if (!data || unavailable(data)) return '';
+  // The VOX endpoint can return just the clip ID, or a full object with clip metadata.
+  const voxFields = ['vocal_audio_url', 'source_clip_id', 'vocal_start_s', 'vocal_end_s', 'wave_response'];
+  const isVox = voxFields.some((key) => key in data) ||
+    Object.keys(data).every((key) => ['id', 'status', 'state'].includes(key));
+  return isVox ? str(data.id).trim() : '';
+}
+
+export function normalizeTask(body: unknown, options: TaskOptions = {}): TaskResult {
   const data = obj(body);
   if (!data) throw new Error('Ace Data Cloud returned an invalid task response.');
+  if (options.lookup && Object.keys(data).length === 0) {
+    throw new Error('Task not found. Check the original task ID and its retention window.');
+  }
+
   let responseValue: unknown = data.response;
   if (typeof responseValue === 'string') {
     try { responseValue = JSON.parse(responseValue); } catch { responseValue = null; }
   }
   const response = obj(responseValue);
   const task = obj(data.task);
-  const taskId = id(data.task_id) || id(data.id) || id(task?.id) || id(response?.task_id) || fallbackTaskId;
-  const traceId = str(data.trace_id) || str(response?.trace_id) || str(task?.trace_id);
-  const states = [data.status, data.state, task?.status, task?.state, response?.status, response?.state]
-    .filter((value): value is string => typeof value === 'string')
-    .map((value) => value.toLowerCase());
-  const urls = [...new Set([...mediaUrls(data), ...mediaUrls(response)])];
-  const unfinished = 'finished_at' in data && data.finished_at == null;
-  const hasFailure = states.some((state) => failed.has(state)) || data.success === false || response?.success === false || Boolean(data.error) || Boolean(response?.error);
-  const isPending = unfinished || states.some((state) => pending.has(state));
-  const hasSuccess = states.some((state) => successful.has(state)) || response?.success === true || urls.length > 0;
-  const outerPending = (typeof data.status === 'string' && pending.has(data.status.toLowerCase())) || (typeof data.state === 'string' && pending.has(data.state.toLowerCase()));
-  const status: TaskResult['status'] = outerPending ? 'pending' : hasFailure ? 'failed' : isPending ? 'pending' : hasSuccess ? 'succeeded' : 'pending';
+  const ids = [data.task_id, data.id, task?.id, response?.task_id].map(id).filter(Boolean);
+  const taskId = options.taskId || ids[0] || '';
+  if ((options.lookup && !ids.length) || ids.some((value) => taskKey(value) !== taskKey(taskId))) {
+    throw new Error('The response did not match the requested original task.');
+  }
+  const traces = [data.trace_id, response?.trace_id, task?.trace_id].map(str).filter(Boolean);
+  const traceId = traces[0] || '';
+  if (traces.some((trace) => trace !== traceId)) {
+    throw new Error('The response did not match the original task trace.');
+  }
+
+  const payload = response ?? ('response' in data ? null : data);
+  const content = obj(payload?.data);
+  const upsampledTags = str(content?.upsampled_tags).trim();
+  const lyrics = lyricsFrom(payload?.data);
+  const vocalClipId = vocalClipIdFrom(content);
+  const urls = mediaUrls(payload);
+  const hasResult = options.textResult === 'style' ? Boolean(upsampledTags) :
+    options.textResult === 'lyrics' ? lyrics.length > 0 :
+      urls.length > 0 || Boolean(upsampledTags || vocalClipId) || lyrics.length > 0;
+  const outerStates = [...states(data), ...states(task)];
+  const allStates = [...outerStates, ...states(response), ...states(content)];
+  const outerPending = outerStates.some((state) => pending.has(state));
+  const hasFailure = allStates.some((state) => failed.has(state)) ||
+    data.success === false || response?.success === false || Boolean(data.error) || Boolean(response?.error);
+  const hasFinish = data.finished_at != null && data.finished_at !== '';
+  const lookup = options.lookup || 'created_at' in data || 'response' in data;
+  const terminal = hasFinish || outerStates.some((state) => successful.has(state)) ||
+    (!lookup && (Boolean(options.textResult) || (data.success === true && hasResult)));
+  const waiting = ('finished_at' in data && !hasFinish) || allStates.some((state) => pending.has(state)) || !terminal;
+  const status: TaskResult['status'] = outerPending ? 'pending' : hasFailure ? 'failed' :
+    waiting ? 'pending' : hasResult ? 'succeeded' : 'failed';
   const cost = obj(response?.cost) ?? obj(data.cost);
   const amount = cost?.amount;
+
   return {
     taskId, traceId, status, success: status === 'succeeded',
-    mediaUrls: status === 'succeeded' ? urls : [],
-    costCredits: typeof amount === 'number' && Number.isFinite(amount) ? amount : null
+    mediaUrls: status === 'succeeded' && !options.textResult ? urls : [],
+    costCredits: typeof amount === 'number' && Number.isFinite(amount) ? amount : null,
+    ...(status === 'succeeded' && upsampledTags ? { upsampledTags } : {}),
+    ...(status === 'succeeded' && lyrics.length ? { lyrics } : {}),
+    ...(status === 'succeeded' && vocalClipId ? { vocalClipId } : {}),
+    ...(status === 'failed' && !hasFailure ? { errorCode: 'missing_result' as const } : {}),
   };
 }
 
@@ -117,15 +193,38 @@ export async function submitGeneration(input: GenerateInput, apiKey: string): Pr
   return result;
 }
 
+export async function optimizeStyle(prompt: string, apiKey: string): Promise<TaskResult> {
+  return normalizeTask(await post('/suno/style', apiKey, { prompt }), { textResult: 'style' });
+}
+
+export async function generateLyrics(prompt: string, model: 'default' | 'remi-v1', apiKey: string): Promise<TaskResult> {
+  return normalizeTask(await post('/suno/lyrics', apiKey, { prompt, model }), { textResult: 'lyrics' });
+}
+
+export async function extractVocalClip(input: { audioId: string; start: number; end: number }, apiKey: string): Promise<TaskResult> {
+  if (input.start < 0 || input.end <= input.start || input.end - input.start >= 30) {
+    throw new Error('Use a vocal interval with 0 ≤ start < end and a duration under 30 seconds.');
+  }
+  const result = normalizeTask(await post('/suno/vox', apiKey, {
+    audio_id: input.audioId, vocal_start: input.start, vocal_end: input.end, async: true
+  }));
+  if (result.status === 'pending' && !result.taskId) {
+    throw new Error('VOX returned no task ID. Check request history before submitting again.');
+  }
+  return result;
+}
+
 export async function retrieveTask(taskId: string, apiKey: string): Promise<TaskResult> {
   const body = await post(TASK_PATH, apiKey, { action: 'retrieve', id: taskId });
-  return normalizeTask(body, taskId);
+  return normalizeTask(body, { lookup: true, taskId });
 }
 
 export async function retrieveTasks(taskIds: string[], apiKey: string): Promise<{ status: 'pending' | 'succeeded' | 'failed'; success: boolean; taskIds: string[]; mediaUrls: string[]; items: TaskResult[] }> {
   if (taskIds.length === 0 || taskIds.length > 20 || taskIds.some((taskId) => !taskId.trim())) {
     throw new Error('Provide 1 to 20 existing task IDs.');
   }
+  const requested = new Set(taskIds.map(taskKey));
+  if (requested.size !== taskIds.length) throw new Error('Task IDs must be unique.');
   const body = await post(TASK_PATH, apiKey, { action: 'retrieve_batch', ids: taskIds });
   const envelope = obj(body);
   const rawItems = Array.isArray(body)
@@ -133,13 +232,19 @@ export async function retrieveTasks(taskIds: string[], apiKey: string): Promise<
     : Array.isArray(envelope?.items) ? envelope.items
     : Array.isArray(envelope?.tasks) ? envelope.tasks
     : Array.isArray(envelope?.data) ? envelope.data
-    : [];
-  // Batch APIs omit missing tasks; response position does not identify a task.
-  const items = rawItems.map((item) => normalizeTask(item));
-  const returnedIds = new Set(items.map((item) => item.taskId));
-  const hasAllTasks = taskIds.every((taskId) => returnedIds.has(taskId))
-    && items.every((item) => taskIds.includes(item.taskId));
-  const status = !hasAllTasks || items.length === 0 || items.some((item) => item.status === 'pending')
+    : null;
+  if (!rawItems) throw new Error('The response did not contain a task list.');
+  const ids = new Set<string>();
+  const items = rawItems.filter((item) => item !== null).map((item) => {
+    const task = normalizeTask(item, { lookup: true });
+    const key = taskKey(task.taskId);
+    if (!requested.has(key) || ids.has(key)) {
+      throw new Error('The response did not match the requested original tasks.');
+    }
+    ids.add(key);
+    return task;
+  });
+  const status = items.length !== taskIds.length || items.some((item) => item.status === 'pending')
     ? 'pending'
     : items.some((item) => item.status === 'failed') ? 'failed' : 'succeeded';
   return {
